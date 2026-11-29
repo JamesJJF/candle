@@ -145,6 +145,10 @@ impl Attention {
         })
     }
 
+    pub fn reset_kv_cache(&self) {
+        self.kv_cache.lock().expect("kv cache lock").reset();
+    }
+
     #[allow(clippy::too_many_arguments)]
     fn forward(
         &self,
@@ -294,6 +298,12 @@ impl Qwen3VLTextModel {
             dtype: vb.dtype(),
             num_attn_heads: cfg.num_attention_heads,
         })
+    }
+
+    pub fn reset_kv_cache(&self) {
+        for layer in &self.layers {
+            layer.self_attn.reset_kv_cache();
+        }
     }
 
     pub fn embed_tokens(&self, input_ids: &Tensor) -> Result<Tensor> {
