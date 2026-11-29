@@ -26,6 +26,10 @@ impl Qwen3VLModel {
         Ok(Self { text, vision })
     }
 
+    pub fn reset_kv_cache(&self) {
+        self.text.reset_kv_cache();
+    }
+
     fn prepare_decoder_attention_mask(
         &self,
         b_size: usize,
@@ -67,17 +71,13 @@ impl Qwen3VLModel {
         seqlen_offsets: &[usize],
     ) -> Result<Tensor> {
         let (bs, seqlen) = input_ids.dims2()?;
-        let attention_mask = if seqlen <= 1 {
-            Some(self.prepare_decoder_attention_mask(
-                bs,
-                seqlen,
-                seqlen_offsets[0],
-                self.text.dtype,
-                input_ids.device(),
-            )?)
-        } else {
-            None
-        };
+        let attention_mask = Some(self.prepare_decoder_attention_mask(
+            bs,
+            seqlen,
+            seqlen_offsets[0],
+            self.text.dtype,
+            input_ids.device(),
+        )?);
 
         let mut input_embeds = self.text.embed_tokens(input_ids)?;
         let (batch_size, seq_len, hidden_dim) = input_embeds.dims3()?;
@@ -266,5 +266,67 @@ impl Qwen3VLModel {
             deepstack_visual_embeds.as_deref(),
         )?;
         Ok(out)
+    }
+}
+
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use candle_nn::Activation;
+
+    fn tiny_config() -> Config {
+        Config {
+            text_config: config::TextConfig {
+                head_dim: 4,
+                vocab_size: 16,
+                hidden_size: 8,
+                intermediate_size: 16,
+                num_hidden_layers: 1,
+                num_attention_heads: 2,
+                num_key_value_heads: 1,
+                hidden_act: Activation::Silu,
+                max_position_embeddings: 16,
+                rms_norm_eps: 1e-6,
+                tie_word_embeddings: true,
+                rope_theta: 10_000.0,
+                sliding_window: None,
+            },
+            vision_config: config::VisionConfig {
+                depth: 1,
+                hidden_size: 8,
+                out_hidden_size: 8,
+                hidden_act: Activation::Gelu,
+                intermediate_size: 16,
+                num_heads: 2,
+                in_chans: 3,
+                patch_size: 2,
+                spatial_merge_size: 1,
+                temporal_patch_size: 2,
+                num_position_embeddings: 4,
+                deepstack_visual_indexes: Vec::new(),
+            },
+            image_token_id: 14,
+            video_token_id: 15,
+            vision_start_token_id: 12,
+            vision_end_token_id: 13,
+        }
+    }
+
+    #[test]
+    fn multi_token_prefill_has_a_causal_mask() {
+        let model = Qwen3VLModel::new(
+            &tiny_config(),
+            VarBuilder::zeros(DType::F32, &Device::Cpu),
+        )
+        .unwrap();
+        let mask = model
+            .prepare_decoder_attention_mask(1, 2, 0, DType::F32, &Device::Cpu)
+            .unwrap();
+        assert_eq!(mask.dims(), &[1, 2, 2, 2]);
+        let values = mask.i((0, ..)).unwrap().to_vec3::<f32>().unwrap();
+        assert!(values[0][0][1].is_infinite());
+        assert!(values[0][0][1].is_sign_negative());
+        assert_eq!(values[1][0][0], 0.0);
     }
 }
