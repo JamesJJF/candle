@@ -26,6 +26,10 @@ impl Qwen3VLModel {
         Ok(Self { text, vision })
     }
 
+    pub fn reset_kv_cache(&self) {
+        self.text.reset_kv_cache();
+    }
+
     fn prepare_decoder_attention_mask(
         &self,
         b_size: usize,
@@ -34,6 +38,15 @@ impl Qwen3VLModel {
         dtype: DType,
         device: &Device,
     ) -> Result<Tensor> {
+        if tgt_len == 1 {
+            // Single-token decode has no future position to mask. Avoid a host
+            // vector allocation and expand on every layer/token.
+            return Tensor::zeros(
+                (b_size, self.text.num_attn_heads, 1, 1 + seqlen_offset),
+                dtype,
+                device,
+            );
+        }
         let mask: Vec<_> = (0..tgt_len)
             .flat_map(|i| (0..tgt_len).map(move |j| if i < j { f32::NEG_INFINITY } else { 0f32 }))
             .collect();
@@ -67,17 +80,13 @@ impl Qwen3VLModel {
         seqlen_offsets: &[usize],
     ) -> Result<Tensor> {
         let (bs, seqlen) = input_ids.dims2()?;
-        let attention_mask = if seqlen <= 1 {
-            Some(self.prepare_decoder_attention_mask(
-                bs,
-                seqlen,
-                seqlen_offsets[0],
-                self.text.dtype,
-                input_ids.device(),
-            )?)
-        } else {
-            None
-        };
+        let attention_mask = Some(self.prepare_decoder_attention_mask(
+            bs,
+            seqlen,
+            seqlen_offsets[0],
+            self.text.dtype,
+            input_ids.device(),
+        )?);
 
         let mut input_embeds = self.text.embed_tokens(input_ids)?;
         let (batch_size, seq_len, hidden_dim) = input_embeds.dims3()?;
