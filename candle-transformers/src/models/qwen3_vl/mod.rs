@@ -38,6 +38,15 @@ impl Qwen3VLModel {
         dtype: DType,
         device: &Device,
     ) -> Result<Tensor> {
+        if tgt_len == 1 {
+            // Single-token decode has no future position to mask. Avoid a host
+            // vector allocation and expand on every layer/token.
+            return Tensor::zeros(
+                (b_size, self.text.num_attn_heads, 1, 1 + seqlen_offset),
+                dtype,
+                device,
+            );
+        }
         let mask: Vec<_> = (0..tgt_len)
             .flat_map(|i| (0..tgt_len).map(move |j| if i < j { f32::NEG_INFINITY } else { 0f32 }))
             .collect();

@@ -102,7 +102,6 @@ struct Attention {
     num_kv_heads: usize,
     head_dim: usize,
     rotary_emb: Arc<RotaryEmbedding>,
-    n_kv_groups: usize,
     softmax_scale: f64,
     kv_cache: Arc<Mutex<KvCache>>,
 }
@@ -139,7 +138,6 @@ impl Attention {
             num_kv_heads,
             head_dim: cfg.head_dim,
             rotary_emb,
-            n_kv_groups: cfg.num_attention_heads / cfg.num_key_value_heads,
             softmax_scale: 1.0 / (cfg.head_dim as f64).sqrt(),
             kv_cache: Arc::new(Mutex::new(KvCache::new(2, cfg.max_position_embeddings))),
         })
@@ -186,21 +184,19 @@ impl Attention {
             .expect("Need a lock because of the deepstack injection")
             .append(&k, &v)?;
 
-        let k = crate::utils::repeat_kv(k, self.n_kv_groups)?.contiguous()?;
-        let v = crate::utils::repeat_kv(v, self.n_kv_groups)?.contiguous()?;
-
-        let mut attn_output = {
-            let attn_weights = (q.matmul(&k.transpose(2, 3)?)? * self.softmax_scale)?;
-
-            let attn_weights = match attention_mask {
-                None => attn_weights,
-                Some(mask) => attn_weights.broadcast_add(mask)?,
-            };
-            let attn_weights = candle_nn::ops::softmax_last_dim(&attn_weights)?;
-            attn_weights.matmul(&v)?
-        };
-
-        attn_output = attn_output.transpose(1, 2)?.reshape((b_sz, q_len, ()))?;
+        // GQA consumes separate query and KV head counts directly, avoiding
+        // materialized repeat_kv copies while preserving the explicit
+        // offset-aware causal mask.
+        let attn_output = candle_nn::ops::sdpa(
+            &q,
+            &k,
+            &v,
+            attention_mask,
+            false,
+            self.softmax_scale as f32,
+            1.0,
+        )?;
+        let attn_output = attn_output.transpose(1, 2)?.reshape((b_sz, q_len, ()))?;
 
         self.o_proj.forward(&attn_output)
     }
@@ -250,6 +246,33 @@ impl DecoderLayer {
             .mlp
             .forward(&xs.apply(&self.post_attention_layernorm)?)?;
         residual + xs
+    }
+}
+
+struct DeepStackContext {
+    position_per_rank: Tensor,
+    masked_count: usize,
+}
+
+impl DeepStackContext {
+    fn new(visual_pos_masks: &Tensor, device: &Device) -> Result<Self> {
+        let mask = visual_pos_masks.to_device(device)?.to_dtype(DType::F32)?;
+        let mask_flat = mask.flatten_all()?;
+        let masked_count = mask_flat.sum_all()?.to_scalar::<f32>()? as usize;
+        let total_positions = mask_flat.dim(0)?;
+        let prefix = mask_flat.cumsum(0)?;
+        let rank = (prefix - &mask_flat)?.mul(&mask_flat)?;
+        let rank_u32 = rank.to_dtype(DType::U32)?;
+        let positions = Tensor::arange(0u32, total_positions as u32, device)?;
+        let positions_f32 = positions.to_dtype(DType::F32)?;
+        let masked_positions = positions_f32.mul(&mask_flat)?;
+        let mut position_per_rank = Tensor::zeros((masked_count,), DType::F32, device)?;
+        position_per_rank = position_per_rank.scatter_add(&rank_u32, &masked_positions, 0)?;
+        let position_per_rank = position_per_rank.to_dtype(DType::U32)?;
+        Ok(Self {
+            position_per_rank,
+            masked_count,
+        })
     }
 }
 
@@ -319,23 +342,22 @@ impl Qwen3VLTextModel {
         deepstack_visual_embeds: Option<&[Tensor]>,
     ) -> Result<Tensor> {
         let (_, seq_len, _) = xs.dims3()?;
+        let attention_mask = attention_mask
+            .map(|mask| mask.to_device(xs.device()))
+            .transpose()?;
+        let deepstack_context = visual_pos_masks
+            .map(|mask| DeepStackContext::new(mask, xs.device()))
+            .transpose()?;
 
         for (i, layer) in self.layers.iter().enumerate() {
-            xs = layer.forward(
-                &xs,
-                attention_mask
-                    .as_ref()
-                    .map(|m| m.to_device(xs.device()).unwrap())
-                    .as_ref(),
-                seqlen_offsets,
-            )?;
+            xs = layer.forward(&xs, attention_mask.as_ref(), seqlen_offsets)?;
 
             // Integrate DeepStack visual features when provided.
-            if let (Some(visual_pos_masks), Some(deepstack)) =
-                (visual_pos_masks, deepstack_visual_embeds)
+            if let (Some(context), Some(deepstack)) =
+                (deepstack_context.as_ref(), deepstack_visual_embeds)
             {
                 if i < deepstack.len() {
-                    xs = self.deepstack_process(xs, visual_pos_masks, &deepstack[i])?;
+                    xs = self.deepstack_process(xs, context, &deepstack[i])?;
                 }
             }
         }
@@ -351,16 +373,12 @@ impl Qwen3VLTextModel {
     fn deepstack_process(
         &self,
         hidden_states: Tensor,
-        visual_pos_masks: &Tensor,
+        context: &DeepStackContext,
         visual_embeds: &Tensor,
     ) -> Result<Tensor> {
         let device = hidden_states.device();
         let dtype = hidden_states.dtype();
-
-        let mask = visual_pos_masks.to_device(device)?.to_dtype(DType::F32)?;
-        let mask_flat = mask.flatten_all()?;
-
-        let masked_count = mask_flat.sum_all()?.to_scalar::<f32>()? as usize;
+        let masked_count = context.masked_count;
         let visual_embeds = visual_embeds.to_device(device)?.to_dtype(dtype)?;
 
         if masked_count == 0 {
@@ -384,20 +402,10 @@ impl Qwen3VLTextModel {
         let (batch, seq, hidden) = hidden_states.dims3()?;
         let total_positions = batch * seq;
         let mut hidden_flat = hidden_states.reshape((total_positions, hidden))?;
-
-        let prefix = mask_flat.cumsum(0)?;
-        let rank = (prefix - &mask_flat)?.mul(&mask_flat)?;
-        let rank_u32 = rank.to_dtype(DType::U32)?;
-
-        let positions = Tensor::arange(0u32, total_positions as u32, device)?;
-        let positions_f32 = positions.to_dtype(DType::F32)?;
-        let masked_positions = positions_f32.mul(&mask_flat)?;
-
-        let mut position_per_rank = Tensor::zeros((masked_count,), DType::F32, device)?;
-        position_per_rank = position_per_rank.scatter_add(&rank_u32, &masked_positions, 0)?;
-        let position_per_rank = position_per_rank.to_dtype(DType::U32)?;
-
-        let linear_index = position_per_rank.unsqueeze(1)?.repeat((1, hidden))?;
+        let linear_index = context
+            .position_per_rank
+            .unsqueeze(1)?
+            .repeat((1, hidden))?;
 
         hidden_flat = hidden_flat.scatter_add(&linear_index, &visual_embeds, 0)?;
         hidden_flat.reshape((batch, seq, hidden))

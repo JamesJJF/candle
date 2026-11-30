@@ -1,4 +1,5 @@
 use std::f64;
+use std::sync::Mutex;
 
 use candle::{DType, Device, IndexOp, Result, Tensor, D};
 use candle_nn::{
@@ -164,9 +165,10 @@ impl VisionAttention {
                 let attn_weights = candle_nn::ops::softmax_last_dim(&attn_weights)?;
                 attn_weights.matmul(&v)?
             };
+            // Keep chunk production asynchronous. Subsequent tensor operations
+            // consume the result; no host scalar read requires a full-device
+            // synchronization on every attention chunk.
             chunk_out = chunk_out.squeeze(0)?.transpose(0, 1)?;
-
-            chunk_out.device().synchronize()?;
             chunk_out = chunk_out.reshape((len, self.num_heads * self.head_dim))?;
             outputs.push(chunk_out.to_dtype(xs.dtype())?);
         }
@@ -303,6 +305,8 @@ impl VisionRotaryEmbedding {
     }
 }
 
+type GridPlan = (Vec<Vec<u32>>, Tensor, Tensor);
+
 pub struct Qwen3VLVisionModel {
     patch_embed: PatchEmbed,
     pos_embed: Embedding,
@@ -311,6 +315,7 @@ pub struct Qwen3VLVisionModel {
     deepstack_mergers: Vec<PatchMerger>,
     deepstack_lookup: Vec<Option<usize>>,
     rotary_pos_emb: VisionRotaryEmbedding,
+    grid_plans: Mutex<Option<GridPlan>>,
     spatial_merge_size: usize,
     num_grid_per_side: usize,
     hidden_size: usize,
@@ -364,6 +369,7 @@ impl Qwen3VLVisionModel {
             deepstack_mergers,
             deepstack_lookup,
             rotary_pos_emb,
+            grid_plans: Mutex::new(None),
             spatial_merge_size: cfg.spatial_merge_size,
             num_grid_per_side,
             hidden_size: cfg.hidden_size,
@@ -558,10 +564,23 @@ impl Qwen3VLVisionModel {
     pub fn forward(&self, xs: &Tensor, grid_thw: &Tensor) -> Result<(Tensor, Vec<Tensor>)> {
         let dtype = self.pos_embed.embeddings().dtype();
         let xs = self.patch_embed.forward(&xs.to_dtype(dtype)?)?;
-        let pos_embeds = self.fast_pos_embed_interpolate(grid_thw)?;
+        let grid_key = grid_thw.to_vec2::<u32>()?;
+        let (pos_embeds, rotary_pos_emb) = {
+            let mut cache = self
+                .grid_plans
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner());
+            if let Some((_, pos, rotary)) = cache.as_ref().filter(|(key, _, _)| key == &grid_key)
+            {
+                (pos.clone(), rotary.clone())
+            } else {
+                let pos = self.fast_pos_embed_interpolate(grid_thw)?;
+                let rotary = self.rot_pos_emb(grid_thw)?;
+                *cache = Some((grid_key, pos.clone(), rotary.clone()));
+                (pos, rotary)
+            }
+        };
         let mut hidden_states = xs.add(&pos_embeds)?;
-
-        let rotary_pos_emb = self.rot_pos_emb(grid_thw)?;
         let seq_len = hidden_states.dim(0)?;
         let rotary_pos_emb = rotary_pos_emb.reshape((seq_len, ()))?;
         let emb = Tensor::cat(&[&rotary_pos_emb, &rotary_pos_emb], D::Minus1)?;
