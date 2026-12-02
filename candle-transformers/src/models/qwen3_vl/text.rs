@@ -145,6 +145,10 @@ impl Attention {
         })
     }
 
+    pub fn reset_kv_cache(&self) {
+        self.kv_cache.lock().expect("kv cache lock").reset();
+    }
+
     #[allow(clippy::too_many_arguments)]
     fn forward(
         &self,
@@ -296,6 +300,12 @@ impl Qwen3VLTextModel {
         })
     }
 
+    pub fn reset_kv_cache(&self) {
+        for layer in &self.layers {
+            layer.self_attn.reset_kv_cache();
+        }
+    }
+
     pub fn embed_tokens(&self, input_ids: &Tensor) -> Result<Tensor> {
         self.embed_tokens.forward(input_ids)
     }
@@ -391,5 +401,50 @@ impl Qwen3VLTextModel {
 
         hidden_flat = hidden_flat.scatter_add(&linear_index, &visual_embeds, 0)?;
         hidden_flat.reshape((batch, seq, hidden))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn tiny_config() -> TextConfig {
+        TextConfig {
+            head_dim: 4,
+            vocab_size: 16,
+            hidden_size: 8,
+            intermediate_size: 16,
+            num_hidden_layers: 2,
+            num_attention_heads: 2,
+            num_key_value_heads: 1,
+            hidden_act: Activation::Silu,
+            max_position_embeddings: 8,
+            rms_norm_eps: 1e-6,
+            tie_word_embeddings: true,
+            rope_theta: 10_000.0,
+            sliding_window: None,
+        }
+    }
+
+    #[test]
+    fn model_reset_clears_every_decoder_layer_cache() -> Result<()> {
+        let device = Device::Cpu;
+        let model = Qwen3VLTextModel::new(&tiny_config(), VarBuilder::zeros(DType::F32, &device))?;
+        let kv = Tensor::ones((1, 1, 1, 4), DType::F32, &device)?;
+        for layer in &model.layers {
+            let mut cache = layer.self_attn.kv_cache.lock().unwrap();
+            cache.append(&kv, &kv)?;
+            assert_eq!(cache.current_seq_len(), 1);
+        }
+
+        model.reset_kv_cache();
+
+        for layer in &model.layers {
+            let cache = layer.self_attn.kv_cache.lock().unwrap();
+            assert_eq!(cache.current_seq_len(), 0);
+            assert!(cache.k()?.is_none());
+            assert!(cache.v()?.is_none());
+        }
+        Ok(())
     }
 }

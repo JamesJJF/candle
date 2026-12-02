@@ -26,6 +26,12 @@ impl Qwen3VLModel {
         Ok(Self { text, vision })
     }
 
+    /// Clear all decoder state between independent image/text episodes.
+    /// Reusing K/V from a previous frame silently contaminates the next answer.
+    pub fn reset_kv_cache(&self) {
+        self.text.reset_kv_cache();
+    }
+
     fn prepare_decoder_attention_mask(
         &self,
         b_size: usize,
@@ -67,17 +73,15 @@ impl Qwen3VLModel {
         seqlen_offsets: &[usize],
     ) -> Result<Tensor> {
         let (bs, seqlen) = input_ids.dims2()?;
-        let attention_mask = if seqlen <= 1 {
-            Some(self.prepare_decoder_attention_mask(
-                bs,
-                seqlen,
-                seqlen_offsets[0],
-                self.text.dtype,
-                input_ids.device(),
-            )?)
-        } else {
-            None
-        };
+        // Prefill is causal too. Without this mask, later tokens influence the
+        // hidden states whose K/V are cached for every subsequent decode step.
+        let attention_mask = Some(self.prepare_decoder_attention_mask(
+            bs,
+            seqlen,
+            seqlen_offsets[0],
+            self.text.dtype,
+            input_ids.device(),
+        )?);
 
         let mut input_embeds = self.text.embed_tokens(input_ids)?;
         let (batch_size, seq_len, hidden_dim) = input_embeds.dims3()?;
@@ -266,5 +270,73 @@ impl Qwen3VLModel {
             deepstack_visual_embeds.as_deref(),
         )?;
         Ok(out)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use candle_nn::Activation;
+    use config::{TextConfig, VisionConfig};
+
+    fn tiny_config() -> Config {
+        Config {
+            text_config: TextConfig {
+                head_dim: 4,
+                vocab_size: 16,
+                hidden_size: 8,
+                intermediate_size: 16,
+                num_hidden_layers: 1,
+                num_attention_heads: 2,
+                num_key_value_heads: 1,
+                hidden_act: Activation::Silu,
+                max_position_embeddings: 8,
+                rms_norm_eps: 1e-6,
+                tie_word_embeddings: true,
+                rope_theta: 10_000.0,
+                sliding_window: None,
+            },
+            vision_config: VisionConfig {
+                depth: 1,
+                hidden_size: 8,
+                out_hidden_size: 8,
+                hidden_act: Activation::Gelu,
+                intermediate_size: 16,
+                num_heads: 2,
+                in_chans: 3,
+                patch_size: 2,
+                spatial_merge_size: 2,
+                temporal_patch_size: 2,
+                num_position_embeddings: 16,
+                deepstack_visual_indexes: Vec::new(),
+            },
+            image_token_id: 14,
+            video_token_id: 15,
+            vision_start_token_id: 12,
+            vision_end_token_id: 13,
+        }
+    }
+
+    #[test]
+    fn prefill_mask_blocks_future_and_preserves_cached_history() -> Result<()> {
+        let device = Device::Cpu;
+        let model = Qwen3VLModel::new(&tiny_config(), VarBuilder::zeros(DType::F32, &device))?;
+        let offset = 2;
+        let mask = model.prepare_decoder_attention_mask(1, 3, offset, DType::F32, &device)?;
+        let values = mask.flatten_all()?.to_vec1::<f32>()?;
+        assert_eq!(mask.dims(), &[1, 2, 3, 5]);
+        for head in 0..2 {
+            for i in 0..3 {
+                for j in 0..5 {
+                    let value = values[(head * 3 + i) * 5 + j];
+                    if j >= offset && j - offset > i {
+                        assert!(value.is_infinite() && value.is_sign_negative());
+                    } else {
+                        assert_eq!(value, 0.0);
+                    }
+                }
+            }
+        }
+        Ok(())
     }
 }
