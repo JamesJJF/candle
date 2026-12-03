@@ -1,7 +1,9 @@
 #![allow(clippy::cast_possible_truncation, clippy::cast_precision_loss)]
 
-use candle::{DType, Device, IndexOp, Result, Tensor, D};
+use candle::{DType, Device, DeviceLocation, IndexOp, Result, Tensor, D};
 use candle_nn::VarBuilder;
+use std::collections::HashMap;
+use std::sync::Mutex;
 use text::Qwen3VLTextModel;
 use vision::Qwen3VLVisionModel;
 
@@ -14,16 +16,23 @@ pub use config::Config;
 
 use crate::models::deepseek2::NonZeroOp;
 
+type PrefillMaskCache = Mutex<HashMap<(usize, usize, usize, DType, DeviceLocation), Tensor>>;
+
 pub struct Qwen3VLModel {
     text: Qwen3VLTextModel,
     vision: Qwen3VLVisionModel,
+    prefill_mask_cache: PrefillMaskCache,
 }
 
 impl Qwen3VLModel {
     pub fn new(cfg: &Config, vb: VarBuilder) -> Result<Self> {
         let vision = Qwen3VLVisionModel::new(&cfg.vision_config, vb.pp("model").pp("visual"))?;
         let text = Qwen3VLTextModel::new(&cfg.text_config, vb.clone())?;
-        Ok(Self { text, vision })
+        Ok(Self {
+            text,
+            vision,
+            prefill_mask_cache: Mutex::new(HashMap::new()),
+        })
     }
 
     /// Clear all decoder state between independent image/text episodes.
@@ -40,6 +49,17 @@ impl Qwen3VLModel {
         dtype: DType,
         device: &Device,
     ) -> Result<Tensor> {
+        let key = (b_size, tgt_len, seqlen_offset, dtype, device.location());
+        if tgt_len > 1 {
+            if let Some(mask) = self
+                .prefill_mask_cache
+                .lock()
+                .expect("mask cache lock")
+                .get(&key)
+            {
+                return Ok(mask.clone());
+            }
+        }
         let mask: Vec<_> = (0..tgt_len)
             .flat_map(|i| (0..tgt_len).map(move |j| if i < j { f32::NEG_INFINITY } else { 0f32 }))
             .collect();
@@ -50,13 +70,22 @@ impl Qwen3VLModel {
         } else {
             mask
         };
-        mask.expand((
-            b_size,
-            self.text.num_attn_heads,
-            tgt_len,
-            tgt_len + seqlen_offset,
-        ))?
-        .to_dtype(dtype)
+        let mask = mask
+            .expand((
+                b_size,
+                self.text.num_attn_heads,
+                tgt_len,
+                tgt_len + seqlen_offset,
+            ))?
+            .to_dtype(dtype)?;
+        if tgt_len > 1 {
+            let mut cache = self.prefill_mask_cache.lock().expect("mask cache lock");
+            if cache.len() >= 8 {
+                cache.clear();
+            }
+            cache.insert(key, mask.clone());
+        }
+        Ok(mask)
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -337,6 +366,24 @@ mod tests {
                 }
             }
         }
+        Ok(())
+    }
+
+    #[test]
+    fn prefill_mask_cache_is_keyed_bounded_and_skips_decode_steps() -> Result<()> {
+        let device = Device::Cpu;
+        let model = Qwen3VLModel::new(&tiny_config(), VarBuilder::zeros(DType::F32, &device))?;
+        model.prepare_decoder_attention_mask(1, 3, 2, DType::F32, &device)?;
+        model.prepare_decoder_attention_mask(1, 3, 2, DType::F32, &device)?;
+        assert_eq!(model.prefill_mask_cache.lock().unwrap().len(), 1);
+        model.prepare_decoder_attention_mask(1, 1, 3, DType::F32, &device)?;
+        assert_eq!(model.prefill_mask_cache.lock().unwrap().len(), 1);
+
+        for batch in 1..=10 {
+            let mask = model.prepare_decoder_attention_mask(batch, 3, 2, DType::F32, &device)?;
+            assert_eq!(mask.dims(), &[batch, 2, 3, 5]);
+        }
+        assert!(model.prefill_mask_cache.lock().unwrap().len() <= 8);
         Ok(())
     }
 }

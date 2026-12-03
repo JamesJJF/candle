@@ -37,7 +37,6 @@ byteorder = "1.4.3"
 candle = { path = "./candle-core", package = "candle-core", version = "0.11.1" }
 candle-datasets = { path = "./candle-datasets", version = "0.11.1" }
 candle-flash-attn = { path = "./candle-flash-attn", version = "0.11.1" }
-candle-flash-attn-v3 = { path = "./candle-flash-attn-v3", version = "0.11.1" }
 candle-kernels = { path = "./candle-kernels", version = "0.11.1" }
 candle-metal-kernels = { path = "./candle-metal-kernels", version = "0.11.1" }
 candle-nn = { path = "./candle-nn", version = "0.11.1" }
@@ -101,6 +100,10 @@ zip = { version = "9.1.3", default-features = false }
 zerocopy = "0.8"
 objc2-metal = { version = "0.3.1" }
 objc2-foundation = { version = "0.3.1" }
+
+[patch.crates-io]
+# RUSTSEC-2026-0450: intel-mkl-src 0.8.1 otherwise pins vulnerable ocipkg ^0.2.8.
+intel-mkl-src = { path = "vendor/intel-mkl-src" }
 
 [profile.release-with-debug]
 inherits = "release"
