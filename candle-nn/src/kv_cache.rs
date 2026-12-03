@@ -55,6 +55,12 @@ impl Cache {
         self.all_data = None;
     }
 
+    /// Start a new logical episode without releasing the existing allocation.
+    /// History becomes inaccessible because the visible length returns to zero.
+    pub fn reset_retain_capacity(&mut self) {
+        self.current_seq_len = 0;
+    }
+
     pub fn append(&mut self, src: &Tensor) -> Result<()> {
         let seq_len = src.dim(self.dim)?;
         // This doesn't seem very idiomatic but because the creation can fail, it's tricky to use
@@ -147,6 +153,12 @@ impl KvCache {
     pub fn reset(&mut self) {
         self.k.reset();
         self.v.reset();
+    }
+
+    /// Clear visible K/V history while retaining the tensors for the next episode.
+    pub fn reset_retain_capacity(&mut self) {
+        self.k.reset_retain_capacity();
+        self.v.reset_retain_capacity();
     }
 }
 
@@ -926,6 +938,50 @@ mod tests {
         assert!(cache.k().is_none());
         assert!(cache.v().is_none());
 
+        Ok(())
+    }
+
+    #[test]
+    fn retain_capacity_reset_preserves_allocation_and_isolates_episodes() -> Result<()> {
+        let device = Device::Cpu;
+        let source = Tensor::ones((1, 16, 1, 32), DType::F32, &device)?;
+        let mut cache = KvCache::new(2, 1024);
+        cache.append(&source, &source)?;
+        cache.reset_retain_capacity();
+
+        assert_eq!(cache.current_seq_len(), 0);
+        assert!(cache.k_cache().all_data().is_some());
+        assert!(cache.v_cache().all_data().is_some());
+        assert_eq!(cache.k()?.unwrap().dims(), &[1, 16, 0, 32]);
+        assert_eq!(cache.v()?.unwrap().dims(), &[1, 16, 0, 32]);
+
+        let fresh = Tensor::zeros((1, 16, 1, 32), DType::F32, &device)?;
+        let (k, v) = cache.append(&fresh, &fresh)?;
+        assert!(k.flatten_all()?.to_vec1::<f32>()?.iter().all(|&x| x == 0.0));
+        assert!(v.flatten_all()?.to_vec1::<f32>()?.iter().all(|&x| x == 0.0));
+
+        fn reset_cycle(retain: bool) -> Result<f64> {
+            let device = Device::Cpu;
+            let source = Tensor::ones((1, 16, 1, 32), DType::F32, &device)?;
+            let mut cache = KvCache::new(2, 1024);
+            cache.append(&source, &source)?;
+            let start = std::time::Instant::now();
+            for _ in 0..32 {
+                if retain {
+                    cache.reset_retain_capacity();
+                } else {
+                    cache.reset();
+                }
+                cache.append(&source, &source)?;
+            }
+            Ok(start.elapsed().as_secs_f64() * 1e3)
+        }
+        let dropping_ms = reset_cycle(false)?;
+        let retaining_ms = reset_cycle(true)?;
+        println!(
+            "KV reset cycles: dropping={dropping_ms:.3} ms, retaining={retaining_ms:.3} ms, speedup={:.2}x",
+            dropping_ms / retaining_ms
+        );
         Ok(())
     }
 

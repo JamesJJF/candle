@@ -146,7 +146,10 @@ impl Attention {
     }
 
     pub fn reset_kv_cache(&self) {
-        self.kv_cache.lock().expect("kv cache lock").reset();
+        self.kv_cache
+            .lock()
+            .expect("kv cache lock")
+            .reset_retain_capacity();
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -442,9 +445,40 @@ mod tests {
         for layer in &model.layers {
             let cache = layer.self_attn.kv_cache.lock().unwrap();
             assert_eq!(cache.current_seq_len(), 0);
-            assert!(cache.k()?.is_none());
-            assert!(cache.v()?.is_none());
+            assert_eq!(cache.k()?.unwrap().dims(), &[1, 1, 0, 4]);
+            assert_eq!(cache.v()?.unwrap().dims(), &[1, 1, 0, 4]);
+            assert!(cache.k_cache().all_data().is_some());
+            assert!(cache.v_cache().all_data().is_some());
         }
+        Ok(())
+    }
+
+    #[test]
+    fn retaining_reset_matches_a_fresh_model_after_a_different_episode() -> Result<()> {
+        let device = Device::Cpu;
+        let varmap = candle_nn::VarMap::new();
+        let vb = VarBuilder::from_varmap(&varmap, DType::F32, &device);
+        let fresh = Qwen3VLTextModel::new(&tiny_config(), vb.clone())?;
+        let reused = Qwen3VLTextModel::new(&tiny_config(), vb)?;
+        let first = Tensor::new(&[1u32, 2], &device)?.unsqueeze(0)?;
+        let second = Tensor::new(&[3u32, 4], &device)?.unsqueeze(0)?;
+
+        let first_hidden = reused.embed_tokens(&first)?;
+        let _ = reused.forward_embeds(first_hidden, None, &[0], None, None)?;
+        reused.reset_kv_cache();
+        let second_hidden = reused.embed_tokens(&second)?;
+        let actual = reused.forward_embeds(second_hidden, None, &[0], None, None)?;
+        let expected_hidden = fresh.embed_tokens(&second)?;
+        let expected = fresh.forward_embeds(expected_hidden, None, &[0], None, None)?;
+
+        let actual = actual.flatten_all()?.to_vec1::<f32>()?;
+        let expected = expected.flatten_all()?.to_vec1::<f32>()?;
+        let max_delta = actual
+            .iter()
+            .zip(&expected)
+            .map(|(a, b)| (a - b).abs())
+            .fold(0.0f32, f32::max);
+        assert!(max_delta < 1e-6, "fresh-model max delta {max_delta}");
         Ok(())
     }
 }
