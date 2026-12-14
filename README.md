@@ -461,3 +461,13 @@ python scripts/syntax_scan.py
 ```
 
 The self-test requires all six malformed fixtures to fail. The normal scan checks Python, shell, JSON, YAML, and TOML files, treats Python `SyntaxWarning` as an error, and exits nonzero on any invalid file. The `source-syntax` CI job runs both commands. Generated, dependency, build, virtual-environment, and vendored directories are excluded.
+
+A normal-scan failure looks like:
+
+```text
+"failures": [
+  {"path": "scripts/bad.py", "error": "expected ':' (bad.py, line 1)"}
+]
+```
+
+Read the path and parser message first, then inspect the identified file and line. The intentional `--selftest` failures prove the gate works; a failure during the normal scan means a real source or configuration issue must be fixed, not excluded or hidden.
