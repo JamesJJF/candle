@@ -8,6 +8,7 @@ import ast
 import json
 import subprocess
 import sys
+import tempfile
 import tomllib
 import warnings
 from pathlib import Path
@@ -28,10 +29,50 @@ SKIP_DIRS = {
 }
 
 
+def selftest() -> int:
+    """Require the CLI to reject every malformed input class."""
+    cases = {
+        "bad.py": "def broken(:\n",
+        "bad.sh": "if true; then\n",
+        "bad.json": "{\n",
+        "bad.yml": "name: Optional: invalid\n",
+        "bad.toml": "[broken\n",
+        "escape.py": r'value = """\m"""' + "\n",
+    }
+    with tempfile.TemporaryDirectory(prefix="source-syntax-selftest-") as directory:
+        root = Path(directory)
+        for name, source in cases.items():
+            (root / name).write_text(source, encoding="utf-8")
+            result = subprocess.run(
+                [sys.executable, str(Path(__file__).resolve()), "--root", str(root)],
+                capture_output=True,
+                text=True,
+                timeout=30,
+                check=False,
+            )
+            if result.returncode != 1:
+                print(f"selftest: {name} returned {result.returncode}, expected 1", file=sys.stderr)
+                return 1
+            try:
+                payload = json.loads(result.stdout)
+            except json.JSONDecodeError:
+                print(f"selftest: {name} did not return JSON evidence", file=sys.stderr)
+                return 1
+            if not payload.get("failures"):
+                print(f"selftest: {name} returned no failure evidence", file=sys.stderr)
+                return 1
+            print(f"selftest: {name} rejected as expected")
+    print("selftest: all six malformed cases returned exit 1")
+    return 0
+
+
 def main() -> int:
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--root", type=Path, default=Path(__file__).resolve().parents[1])
+    parser.add_argument("--selftest", action="store_true", help="reject six intentional malformed fixtures")
     args = parser.parse_args()
+    if args.selftest:
+        return selftest()
     root = args.root.resolve()
     warnings.simplefilter("error", SyntaxWarning)
     counts = {"python": 0, "shell": 0, "json": 0, "yaml": 0, "toml": 0}
