@@ -25,6 +25,9 @@ jobs:
     permissions:
       contents: read
     runs-on: ubuntu-latest
+    env:
+      # Cross builds must not inherit the build host's native CPU features.
+      RUSTFLAGS: -C target-cpu=generic
     strategy:
       fail-fast: false
       matrix:
