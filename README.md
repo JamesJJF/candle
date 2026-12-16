@@ -449,3 +449,25 @@ If you encounter an error like this one `called `Result::unwrap()` on an `Err` v
 `c:\Windows\System32\nvcuda.dll` -> `cuda.dll`
 `c:\Program Files\NVIDIA GPU Computing Toolkit\CUDA\v12.4\bin\cublas64_12.dll` -> `cublas.dll`
 `c:\Program Files\NVIDIA GPU Computing Toolkit\CUDA\v12.4\bin\curand64_10.dll` -> `curand.dll`
+
+## Source syntax checks
+
+Run from the repository root:
+
+```bash
+python -m pip install PyYAML==6.0.3
+python scripts/syntax_scan.py --selftest
+python scripts/syntax_scan.py
+```
+
+The self-test requires all six malformed fixtures to fail. The normal scan checks Python, shell, JSON, YAML, and TOML files, treats Python `SyntaxWarning` as an error, and exits nonzero on any invalid file. The `source-syntax` CI job runs both commands. Generated, dependency, build, virtual-environment, and vendored directories are excluded.
+
+A normal-scan failure looks like:
+
+```text
+"failures": [
+  {"path": "scripts/bad.py", "error": "expected ':' (bad.py, line 1)"}
+]
+```
+
+Read the path and parser message first, then inspect the identified file and line. The intentional `--selftest` failures prove the gate works; a failure during the normal scan means a real source or configuration issue must be fixed, not excluded or hidden.
