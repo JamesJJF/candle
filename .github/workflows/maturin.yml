@@ -27,11 +27,22 @@ jobs:
     runs-on: ubuntu-latest
     env:
       # Cross builds must not inherit the build host's native CPU features.
-      RUSTFLAGS: -C target-cpu=generic
+      RUSTFLAGS: -C target-cpu=generic -C linker=${{ matrix.linker }}
     strategy:
       fail-fast: false
       matrix:
         target: [x86_64, x86, aarch64, s390x, ppc64le]
+        include:
+          - target: x86_64
+            linker: gcc
+          - target: x86
+            linker: gcc
+          - target: aarch64
+            linker: aarch64-unknown-linux-gnu-gcc
+          - target: s390x
+            linker: s390x-unknown-linux-gnu-gcc
+          - target: ppc64le
+            linker: powerpc64le-unknown-linux-gnu-gcc
     steps:
       - uses: actions/checkout@de0fac2e4500dabe0009e67214ff5f5447ce83dd  # v6.0.2
       - uses: actions/setup-python@a309ff8b426b58ec0e2a45f0f869d46889d02405  # v6
@@ -43,6 +54,8 @@ jobs:
           target: ${{ matrix.target }}
           args: --release --out dist --find-interpreter
           sccache: 'true'
+          before-script-linux: |
+            find /etc/yum.repos.d -type f -name '*.repo' -exec sed -i 's|vault.almalinux.org|repo.almalinux.org|g' {} +
           manylinux: 2_34
           working-directory: ./candle-pyo3
       - name: Upload wheels
