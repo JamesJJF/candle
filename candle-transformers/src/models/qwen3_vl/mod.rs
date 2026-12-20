@@ -24,6 +24,28 @@ pub struct Qwen3VLModel {
     prefill_mask_cache: PrefillMaskCache,
 }
 
+fn validate_spans(
+    spans: &[Vec<(usize, usize)>],
+    batch_size: usize,
+    seq_len: usize,
+    required: bool,
+    label: &str,
+) -> Result<()> {
+    if spans.len() > batch_size || (required && spans.len() != batch_size) {
+        candle::bail!("{label} must contain one span list per batch item")
+    }
+    for (batch, batch_spans) in spans.iter().enumerate() {
+        for &(start, end) in batch_spans {
+            if start > end || end > seq_len {
+                candle::bail!(
+                    "{label} span ({start}, {end}) at batch {batch} is outside sequence length {seq_len}"
+                )
+            }
+        }
+    }
+    Ok(())
+}
+
 impl Qwen3VLModel {
     pub fn new(cfg: &Config, vb: VarBuilder) -> Result<Self> {
         let vision = Qwen3VLVisionModel::new(&cfg.vision_config, vb.pp("model").pp("visual"))?;
@@ -102,6 +124,37 @@ impl Qwen3VLModel {
         seqlen_offsets: &[usize],
     ) -> Result<Tensor> {
         let (bs, seqlen) = input_ids.dims2()?;
+        if bs == 0 || seqlen == 0 {
+            candle::bail!("input_ids must have non-zero batch and sequence dimensions")
+        }
+        if seqlens.len() != bs || seqlen_offsets.len() != bs {
+            candle::bail!("seqlens and seqlen_offsets must match the input batch size")
+        }
+        if seqlens.iter().any(|&len| len == 0 || len > seqlen) {
+            candle::bail!("seqlens must be positive and no greater than the input sequence")
+        }
+        if seqlen_offsets
+            .iter()
+            .any(|&offset| offset != seqlen_offsets[0])
+        {
+            candle::bail!(
+                "mixed per-batch sequence offsets are not supported by this attention mask"
+            )
+        }
+        validate_spans(
+            continuous_img_pad.as_slice(),
+            bs,
+            seqlen,
+            pixel_values.is_some(),
+            "continuous_img_pad",
+        )?;
+        validate_spans(
+            continuous_vid_pad.as_slice(),
+            bs,
+            seqlen,
+            pixel_values_videos.is_some(),
+            "continuous_vid_pad",
+        )?;
         // Prefill is causal too. Without this mask, later tokens influence the
         // hidden states whose K/V are cached for every subsequent decode step.
         let attention_mask = Some(self.prepare_decoder_attention_mask(
@@ -282,15 +335,6 @@ impl Qwen3VLModel {
             _ => (None, None),
         };
 
-        let mut ropeidx_attn_mask_bs = Vec::new();
-        let max_seqlens = *seqlens.iter().max().unwrap();
-        for len in &seqlens {
-            ropeidx_attn_mask_bs.push(Tensor::new(
-                [vec![1f32; *len], vec![0f32; max_seqlens - len]].concat(),
-                input_ids.device(),
-            )?);
-        }
-
         let out = self.text.forward_embeds(
             input_embeds,
             attention_mask.as_ref(),
@@ -367,6 +411,64 @@ mod tests {
             }
         }
         Ok(())
+    }
+
+    fn forward_metadata(
+        batch: usize,
+        seqlens: Vec<usize>,
+        offsets: Vec<usize>,
+        spans: Vec<Vec<(usize, usize)>>,
+        with_pixels: bool,
+    ) -> Result<()> {
+        let device = Device::Cpu;
+        let model = Qwen3VLModel::new(&tiny_config(), VarBuilder::zeros(DType::F32, &device))?;
+        let input_ids = Tensor::zeros((batch, 1), DType::U32, &device)?;
+        let pixels = with_pixels
+            .then(|| Tensor::zeros((1, 4), DType::F32, &device))
+            .transpose()?;
+        model.forward(
+            &input_ids,
+            pixels,
+            None,
+            None,
+            None,
+            seqlens,
+            spans,
+            vec![],
+            &offsets,
+        )?;
+        Ok(())
+    }
+
+    #[test]
+    fn invalid_sequence_metadata_and_spans_return_errors() {
+        assert!(forward_metadata(1, vec![], vec![0], vec![], false).is_err());
+        assert!(forward_metadata(1, vec![1], vec![], vec![], false).is_err());
+        assert!(forward_metadata(2, vec![1, 1], vec![0, 1], vec![], false).is_err());
+        assert!(forward_metadata(1, vec![0], vec![0], vec![], false).is_err());
+        assert!(forward_metadata(1, vec![1], vec![0], vec![vec![(1, 0)]], true).is_err());
+        assert!(forward_metadata(2, vec![1], vec![0, 0], vec![], false).is_err());
+    }
+
+    #[test]
+    fn empty_input_sequence_returns_an_error() {
+        let device = Device::Cpu;
+        let model =
+            Qwen3VLModel::new(&tiny_config(), VarBuilder::zeros(DType::F32, &device)).unwrap();
+        let input_ids = Tensor::zeros((1, 0), DType::U32, &device).unwrap();
+        assert!(model
+            .forward(
+                &input_ids,
+                None,
+                None,
+                None,
+                None,
+                vec![0],
+                vec![],
+                vec![],
+                &[0],
+            )
+            .is_err());
     }
 
     #[test]

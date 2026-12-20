@@ -72,12 +72,22 @@ impl Cache {
             self.all_data = Some(ad)
         };
         let ad = self.all_data.as_mut().unwrap();
-        while self.current_seq_len + seq_len > self.max_seq_len {
+        let required_len = self
+            .current_seq_len
+            .checked_add(seq_len)
+            .ok_or_else(|| candle::Error::Msg("KV cache sequence length overflow".into()))?;
+        while required_len > self.max_seq_len {
+            if self.grow_by == 0 {
+                candle::bail!("KV cache cannot grow with a zero grow_by interval")
+            }
             let mut shape = src.dims().to_vec();
             shape[self.dim] = self.grow_by;
             let next_ad = Tensor::zeros(shape, src.dtype(), src.device())?;
             *ad = Tensor::cat(&[&*ad, &next_ad], self.dim)?;
-            self.max_seq_len += self.grow_by;
+            self.max_seq_len = self
+                .max_seq_len
+                .checked_add(self.grow_by)
+                .ok_or_else(|| candle::Error::Msg("KV cache capacity overflow".into()))?;
         }
         ad.slice_set(src, self.dim, self.current_seq_len)?;
         self.current_seq_len += seq_len;
@@ -983,6 +993,14 @@ mod tests {
             dropping_ms / retaining_ms
         );
         Ok(())
+    }
+
+    #[test]
+    fn zero_growth_interval_returns_an_error_instead_of_looping() {
+        let device = Device::Cpu;
+        let source = Tensor::ones((1, 1, 1, 1), DType::F32, &device).unwrap();
+        let mut cache = Cache::new(2, 0);
+        assert!(cache.append(&source).is_err());
     }
 
     #[test]
