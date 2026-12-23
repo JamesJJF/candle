@@ -322,16 +322,15 @@ impl Qwen3VLTextModel {
         deepstack_visual_embeds: Option<&[Tensor]>,
     ) -> Result<Tensor> {
         let (_, seq_len, _) = xs.dims3()?;
+        if seq_len == 0 {
+            candle::bail!("forward_embeds requires a non-empty sequence")
+        }
+        let attention_mask = attention_mask
+            .map(|mask| mask.to_device(xs.device()))
+            .transpose()?;
 
         for (i, layer) in self.layers.iter().enumerate() {
-            xs = layer.forward(
-                &xs,
-                attention_mask
-                    .as_ref()
-                    .map(|m| m.to_device(xs.device()).unwrap())
-                    .as_ref(),
-                seqlen_offsets,
-            )?;
+            xs = layer.forward(&xs, attention_mask.as_ref(), seqlen_offsets)?;
 
             // Integrate DeepStack visual features when provided.
             if let (Some(visual_pos_masks), Some(deepstack)) =
