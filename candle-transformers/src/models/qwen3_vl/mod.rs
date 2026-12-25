@@ -18,6 +18,34 @@ use crate::models::deepseek2::NonZeroOp;
 
 type PrefillMaskCache = Mutex<HashMap<(usize, usize, usize, DType, DeviceLocation), Tensor>>;
 
+fn validate_visual_spans(
+    spans: &[Vec<(usize, usize)>],
+    batch_size: usize,
+    seq_len: usize,
+    modality: &str,
+) -> Result<usize> {
+    if spans.len() > batch_size {
+        candle::bail!(
+            "{modality} span batch count {} exceeds input batch size {batch_size}",
+            spans.len()
+        );
+    }
+    let mut total = 0usize;
+    for (batch, batch_spans) in spans.iter().enumerate() {
+        for &(start, end) in batch_spans {
+            if start > end || end > seq_len {
+                candle::bail!(
+                    "invalid {modality} span ({start}, {end}) for batch {batch} with sequence length {seq_len}"
+                );
+            }
+            total = total
+                .checked_add(end - start)
+                .ok_or_else(|| candle::Error::msg(format!("{modality} span length overflow")))?;
+        }
+    }
+    Ok(total)
+}
+
 pub struct Qwen3VLModel {
     text: Qwen3VLTextModel,
     vision: Qwen3VLVisionModel,
@@ -102,6 +130,12 @@ impl Qwen3VLModel {
         seqlen_offsets: &[usize],
     ) -> Result<Tensor> {
         let (bs, seqlen) = input_ids.dims2()?;
+        if seqlen_offsets.is_empty() {
+            candle::bail!("seqlen_offsets must not be empty");
+        }
+        if seqlens.is_empty() {
+            candle::bail!("seqlens must not be empty");
+        }
         // Prefill is causal too. Without this mask, later tokens influence the
         // hidden states whose K/V are cached for every subsequent decode step.
         let attention_mask = Some(self.prepare_decoder_attention_mask(
@@ -125,6 +159,8 @@ impl Qwen3VLModel {
             let Some(image_grid_thw_ref) = image_grid_thw.as_ref() else {
                 candle::bail!("pixel_values require image_grid_thw");
             };
+            let total_expected =
+                validate_visual_spans(&continuous_img_pad, batch_size, seq_len, "image")?;
             let mut pixel_values = pixel_values.clone();
             let dims = pixel_values.dims();
             if dims.len() == 3 {
@@ -141,10 +177,6 @@ impl Qwen3VLModel {
             let mut offset = 0usize;
             let mut image_mask =
                 Tensor::zeros((batch_size, seq_len), DType::F32, input_ids.device())?;
-            let total_expected: usize = continuous_img_pad
-                .iter()
-                .flat_map(|spans| spans.iter().map(|(s, e)| e - s))
-                .sum();
             if image_embeds.dim(0)? != total_expected {
                 candle::bail!(
                     "Image embedding length {} does not match placeholder tokens {}",
@@ -174,6 +206,8 @@ impl Qwen3VLModel {
             let Some(video_grid_thw_ref) = video_grid_thw.as_ref() else {
                 candle::bail!("pixel_values_videos require video_grid_thw");
             };
+            let total_expected =
+                validate_visual_spans(&continuous_vid_pad, batch_size, seq_len, "video")?;
             let mut pixel_values = pixel_values_videos.clone();
             let dims = pixel_values.dims();
             if dims.len() == 3 {
@@ -190,10 +224,6 @@ impl Qwen3VLModel {
             let mut offset = 0usize;
             let mut video_mask =
                 Tensor::zeros((batch_size, seq_len), DType::F32, input_ids.device())?;
-            let total_expected: usize = continuous_vid_pad
-                .iter()
-                .flat_map(|spans| spans.iter().map(|(s, e)| e - s))
-                .sum();
             if video_embeds.dim(0)? != total_expected {
                 candle::bail!(
                     "Video embedding length {} does not match placeholder tokens {}",
@@ -282,15 +312,6 @@ impl Qwen3VLModel {
             _ => (None, None),
         };
 
-        let mut ropeidx_attn_mask_bs = Vec::new();
-        let max_seqlens = *seqlens.iter().max().unwrap();
-        for len in &seqlens {
-            ropeidx_attn_mask_bs.push(Tensor::new(
-                [vec![1f32; *len], vec![0f32; max_seqlens - len]].concat(),
-                input_ids.device(),
-            )?);
-        }
-
         let out = self.text.forward_embeds(
             input_embeds,
             attention_mask.as_ref(),
@@ -343,6 +364,132 @@ mod tests {
             video_token_id: 15,
             vision_start_token_id: 12,
             vision_end_token_id: 13,
+        }
+    }
+
+    #[test]
+    fn empty_offsets_and_seqlens_are_rejected_without_panicking() {
+        let device = Device::Cpu;
+        let model =
+            Qwen3VLModel::new(&tiny_config(), VarBuilder::zeros(DType::F32, &device)).unwrap();
+        let input_ids = Tensor::new(&[[1u32, 2]], &device).unwrap();
+        let empty_offsets = model.forward(
+            &input_ids,
+            None,
+            None,
+            None,
+            None,
+            vec![2],
+            vec![],
+            vec![],
+            &[],
+        );
+        assert!(empty_offsets.is_err());
+
+        let empty_seqlens = model.forward(
+            &input_ids,
+            None,
+            None,
+            None,
+            None,
+            vec![],
+            vec![],
+            vec![],
+            &[0],
+        );
+        assert!(empty_seqlens.is_err());
+    }
+
+    #[test]
+    fn reversed_and_out_of_range_image_spans_are_rejected() {
+        let device = Device::Cpu;
+        let model =
+            Qwen3VLModel::new(&tiny_config(), VarBuilder::zeros(DType::F32, &device)).unwrap();
+        let input_ids = Tensor::new(&[[1u32, 2]], &device).unwrap();
+        let pixels = Tensor::zeros((1, 2), DType::F32, &device).unwrap();
+        let grid = Tensor::new(&[[1u32, 1, 1]], &device).unwrap();
+        for spans in [vec![(1, 0)], vec![(0, 3)]] {
+            let result = model.forward(
+                &input_ids,
+                Some(pixels.clone()),
+                None,
+                Some(grid.clone()),
+                None,
+                vec![2],
+                vec![spans],
+                vec![],
+                &[0],
+            );
+            assert!(result.is_err());
+        }
+    }
+
+    #[test]
+    fn reversed_and_out_of_range_video_spans_are_rejected() {
+        let device = Device::Cpu;
+        let model =
+            Qwen3VLModel::new(&tiny_config(), VarBuilder::zeros(DType::F32, &device)).unwrap();
+        let input_ids = Tensor::new(&[[1u32, 2]], &device).unwrap();
+        let pixels = Tensor::zeros((1, 2), DType::F32, &device).unwrap();
+        let grid = Tensor::new(&[[1u32, 1, 1]], &device).unwrap();
+        for spans in [vec![(1, 0)], vec![(0, 3)]] {
+            let result = model.forward(
+                &input_ids,
+                None,
+                Some(pixels.clone()),
+                None,
+                Some(grid.clone()),
+                vec![2],
+                vec![],
+                vec![spans],
+                &[0],
+            );
+            assert!(result.is_err());
+        }
+    }
+
+    #[test]
+    fn visual_span_batch_count_is_validated() {
+        let error = validate_visual_spans(&[vec![], vec![]], 1, 2, "image")
+            .expect_err("excess span batches must be rejected");
+        assert!(error.to_string().contains("exceeds input batch size"));
+        assert_eq!(
+            validate_visual_spans(&[vec![(0, 2), (2, 2)]], 1, 2, "image").unwrap(),
+            2
+        );
+    }
+
+    #[test]
+    fn invalid_attention_configs_are_rejected() {
+        let device = Device::Cpu;
+        type InvalidConfigCase<'a> = (&'a str, fn(&mut TextConfig));
+        let cases: [InvalidConfigCase<'_>; 4] = [
+            ("num_attention_heads must be greater than zero", |cfg| {
+                cfg.num_attention_heads = 0;
+            }),
+            ("num_key_value_heads must be greater than zero", |cfg| {
+                cfg.num_key_value_heads = 0;
+            }),
+            ("head_dim must be greater than zero", |cfg| {
+                cfg.head_dim = 0;
+            }),
+            ("must be divisible", |cfg| {
+                cfg.num_attention_heads = 3;
+                cfg.num_key_value_heads = 2;
+            }),
+        ];
+        for (expected, invalidate) in cases {
+            let mut config = tiny_config();
+            invalidate(&mut config.text_config);
+            let result = Qwen3VLModel::new(&config, VarBuilder::zeros(DType::F32, &device));
+            let error = match result {
+                Ok(_) => panic!("invalid configuration was accepted: {expected}"),
+                Err(error) => error,
+            };
+            assert!(
+                error.to_string().contains(expected),
+                "unexpected error: {error}"
+            );
         }
     }
 
