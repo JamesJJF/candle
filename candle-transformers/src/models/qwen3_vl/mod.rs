@@ -384,7 +384,10 @@ mod tests {
             vec![],
             &[],
         );
-        assert!(empty_offsets.is_err());
+        let error = empty_offsets.expect_err("empty offsets must be rejected");
+        assert!(error
+            .to_string()
+            .contains("seqlen_offsets must not be empty"));
 
         let empty_seqlens = model.forward(
             &input_ids,
@@ -397,7 +400,8 @@ mod tests {
             vec![],
             &[0],
         );
-        assert!(empty_seqlens.is_err());
+        let error = empty_seqlens.expect_err("empty sequence lengths must be rejected");
+        assert!(error.to_string().contains("seqlens must not be empty"));
     }
 
     #[test]
@@ -420,7 +424,8 @@ mod tests {
                 vec![],
                 &[0],
             );
-            assert!(result.is_err());
+            let error = result.expect_err("invalid image span must be rejected");
+            assert!(error.to_string().contains("invalid image span"));
         }
     }
 
@@ -444,7 +449,8 @@ mod tests {
                 vec![spans],
                 &[0],
             );
-            assert!(result.is_err());
+            let error = result.expect_err("invalid video span must be rejected");
+            assert!(error.to_string().contains("invalid video span"));
         }
     }
 
