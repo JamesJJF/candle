@@ -267,6 +267,25 @@ pub struct Qwen3VLTextModel {
 
 impl Qwen3VLTextModel {
     pub fn new(cfg: &TextConfig, vb: VarBuilder) -> Result<Self> {
+        if cfg.num_attention_heads == 0 {
+            candle::bail!("num_attention_heads must be greater than zero");
+        }
+        if cfg.num_key_value_heads == 0 {
+            candle::bail!("num_key_value_heads must be greater than zero");
+        }
+        if cfg.head_dim == 0 {
+            candle::bail!("head_dim must be greater than zero");
+        }
+        if !cfg
+            .num_attention_heads
+            .is_multiple_of(cfg.num_key_value_heads)
+        {
+            candle::bail!(
+                "num_attention_heads ({}) must be divisible by num_key_value_heads ({})",
+                cfg.num_attention_heads,
+                cfg.num_key_value_heads
+            );
+        }
         let vb_m = vb.pp("model").pp("language_model");
 
         let embed_tokens = embedding(cfg.vocab_size, cfg.hidden_size, vb_m.pp("embed_tokens"))?;
@@ -322,16 +341,12 @@ impl Qwen3VLTextModel {
         deepstack_visual_embeds: Option<&[Tensor]>,
     ) -> Result<Tensor> {
         let (_, seq_len, _) = xs.dims3()?;
+        let attention_mask = attention_mask
+            .map(|mask| mask.to_device(xs.device()))
+            .transpose()?;
 
         for (i, layer) in self.layers.iter().enumerate() {
-            xs = layer.forward(
-                &xs,
-                attention_mask
-                    .as_ref()
-                    .map(|m| m.to_device(xs.device()).unwrap())
-                    .as_ref(),
-                seqlen_offsets,
-            )?;
+            xs = layer.forward(&xs, attention_mask.as_ref(), seqlen_offsets)?;
 
             // Integrate DeepStack visual features when provided.
             if let (Some(visual_pos_masks), Some(deepstack)) =
