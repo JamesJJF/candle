@@ -62,6 +62,11 @@ impl Cache {
     }
 
     pub fn append(&mut self, src: &Tensor) -> Result<()> {
+        if self.max_seq_len == 0 || self.grow_by == 0 {
+            return Err(candle::Error::msg(
+                "cache max_seq_len and grow_by must be positive",
+            ));
+        }
         let seq_len = src.dim(self.dim)?;
         // This doesn't seem very idiomatic but because the creation can fail, it's tricky to use
         // self.all_data.get_or_insert_with.
@@ -227,6 +232,11 @@ impl RotatingCache {
     }
 
     pub fn append(&mut self, src: &Tensor) -> Result<Tensor> {
+        if self.max_seq_len == 0 {
+            return Err(candle::Error::msg(
+                "rotating cache max_seq_len must be positive",
+            ));
+        }
         let seq_len = src.dim(self.dim)?;
         // This doesn't seem very idiomatic but because the creation can fail, it's tricky to use
         // self.all_data.get_or_insert_with.
@@ -887,6 +897,20 @@ mod tests {
             ]
         );
 
+        Ok(())
+    }
+
+    #[test]
+    fn zero_capacity_caches_fail_instead_of_stalling() -> Result<()> {
+        let device = Device::Cpu;
+        let source = Tensor::ones((1, 16, 1, 32), DType::F32, &device)?;
+        let mut cache = KvCache::new(2, 0);
+        assert!(cache.append(&source, &source).is_err());
+        assert_eq!(cache.current_seq_len(), 0);
+
+        let mut rotating = RotatingCache::new(2, 0);
+        assert!(rotating.append(&source).is_err());
+        assert_eq!(rotating.current_seq_len(), 0);
         Ok(())
     }
 
