@@ -62,7 +62,7 @@ impl Cache {
     }
 
     pub fn append(&mut self, src: &Tensor) -> Result<()> {
-        let seq_len = src.dim(self.dim)?;
+        let seq_len = check_buffer_compat(&self.all_data, self.dim, src)?;
         // This doesn't seem very idiomatic but because the creation can fail, it's tricky to use
         // self.all_data.get_or_insert_with.
         if self.all_data.is_none() {
@@ -72,17 +72,72 @@ impl Cache {
             self.all_data = Some(ad)
         };
         let ad = self.all_data.as_mut().unwrap();
-        while self.current_seq_len + seq_len > self.max_seq_len {
+        let needed = self.current_seq_len.saturating_add(seq_len);
+        if needed > self.max_seq_len {
+            // Grow once by the exact same number of grow_by blocks the incremental loop
+            // would have added (same final max_seq_len and zero contents), instead of
+            // repeatedly concatenating the full buffer O(growth^2) times. Never infinite-loops
+            // when constructed with max_seq_len == 0.
+            let grow_by = self.grow_by.max(1);
+            let extra_blocks = needed
+                .saturating_sub(self.max_seq_len)
+                .saturating_add(grow_by - 1)
+                / grow_by;
+            let new_max = self
+                .max_seq_len
+                .saturating_add(extra_blocks.saturating_mul(grow_by))
+                .max(needed);
+            let add_len = new_max - self.max_seq_len;
             let mut shape = src.dims().to_vec();
-            shape[self.dim] = self.grow_by;
+            shape[self.dim] = add_len;
             let next_ad = Tensor::zeros(shape, src.dtype(), src.device())?;
             *ad = Tensor::cat(&[&*ad, &next_ad], self.dim)?;
-            self.max_seq_len += self.grow_by;
+            self.max_seq_len = new_max;
         }
         ad.slice_set(src, self.dim, self.current_seq_len)?;
         self.current_seq_len += seq_len;
         Ok(())
     }
+}
+
+/// Validate `src` shape (non-cache dims), dtype, and rank compatibility with retained buffer
+/// before mutating anything, returning the sequence length along `dim`.
+fn check_buffer_compat(all_data: &Option<Tensor>, dim: usize, src: &Tensor) -> Result<usize> {
+    let seq_len = src.dim(dim)?;
+    if let Some(ad) = all_data.as_ref() {
+        if ad.dtype() != src.dtype() || ad.rank() != src.rank() {
+            return Err(candle::Error::msg(
+                "KV cache append dtype/rank mismatch with retained allocation",
+            ));
+        }
+        for axis in 0..src.rank() {
+            if axis != dim && ad.dim(axis)? != src.dim(axis)? {
+                return Err(candle::Error::msg(
+                    "KV cache append non-cache dimension mismatch",
+                ));
+            }
+        }
+    }
+    Ok(seq_len)
+}
+
+/// Pre-validate K and V pair lengths and existing allocations so append is atomic.
+fn check_kv_pair_compat(
+    k_all: &Option<Tensor>,
+    k_dim: usize,
+    k: &Tensor,
+    v_all: &Option<Tensor>,
+    v_dim: usize,
+    v: &Tensor,
+) -> Result<()> {
+    let ks = check_buffer_compat(k_all, k_dim, k)?;
+    let vs = check_buffer_compat(v_all, v_dim, v)?;
+    if ks != vs {
+        return Err(candle::Error::msg(format!(
+            "K and V sequence lengths must match ({ks} != {vs})"
+        )));
+    }
+    Ok(())
 }
 
 #[derive(Debug, Clone)]
@@ -123,6 +178,14 @@ impl KvCache {
     }
 
     pub fn append(&mut self, k: &Tensor, v: &Tensor) -> Result<(Tensor, Tensor)> {
+        check_kv_pair_compat(
+            &self.k.all_data,
+            self.k.dim,
+            k,
+            &self.v.all_data,
+            self.v.dim,
+            v,
+        )?;
         self.k.append(k)?;
         self.v.append(v)?;
         let out_k = self.k.current_data()?;
@@ -382,6 +445,14 @@ impl RotatingKvCache {
     }
 
     pub fn append(&mut self, k: &Tensor, v: &Tensor) -> Result<(Tensor, Tensor)> {
+        check_kv_pair_compat(
+            &self.k.all_data,
+            self.k.dim,
+            k,
+            &self.v.all_data,
+            self.v.dim,
+            v,
+        )?;
         let out_k = self.k.append(k)?;
         let out_v = self.v.append(v)?;
         Ok((out_k, out_v))
@@ -982,6 +1053,60 @@ mod tests {
             "KV reset cycles: dropping={dropping_ms:.3} ms, retaining={retaining_ms:.3} ms, speedup={:.2}x",
             dropping_ms / retaining_ms
         );
+        Ok(())
+    }
+
+    #[test]
+    fn kv_pair_mismatch_and_shape_change_reject_atomically() -> Result<()> {
+        let device = Device::Cpu;
+        let k0 = Tensor::ones((1, 2, 3, 4), DType::F32, &device)?;
+        let v0 = Tensor::ones((1, 2, 3, 4), DType::F32, &device)?;
+        let mut cache = KvCache::new(2, 16);
+        cache.append(&k0, &v0)?;
+
+        // K and V sequence lengths differ: rejected before mutating either side.
+        let k_short = Tensor::ones((1, 2, 1, 4), DType::F32, &device)?;
+        assert!(cache.append(&k_short, &v0).is_err());
+        assert_eq!(cache.current_seq_len(), 3);
+        assert_eq!(cache.k()?.unwrap().dims(), &[1, 2, 3, 4]);
+        assert_eq!(cache.v()?.unwrap().dims(), &[1, 2, 3, 4]);
+
+        // After a retain-reset, non-cache dims differing from retained allocation fail atomically.
+        cache.reset_retain_capacity();
+        let v_wrong_dim = Tensor::ones((1, 5, 2, 4), DType::F32, &device)?;
+        let k2 = Tensor::ones((1, 2, 2, 4), DType::F32, &device)?;
+        assert!(cache.append(&k2, &v_wrong_dim).is_err());
+        assert_eq!(cache.current_seq_len(), 0);
+        assert_eq!(cache.k()?.unwrap().dims(), &[1, 2, 0, 4]);
+
+        // RotatingKvCache pair mismatch also atomic.
+        let mut rcache = RotatingKvCache::new(2, 16);
+        assert!(rcache.append(&k0, &k_short).is_err());
+        assert_eq!(rcache.current_seq_len(), 0);
+        Ok(())
+    }
+
+    #[test]
+    fn zero_max_seq_len_grows_once_and_matches_incremental_capacity() -> Result<()> {
+        let device = Device::Cpu;
+        // Zero initial capacity previously looped forever on growth.
+        let mut zero_cap = KvCache::new(2, 0);
+        let batch = Tensor::ones((1, 1, 5, 4), DType::F32, &device)?;
+        zero_cap.append(&batch, &batch)?;
+        assert_eq!(zero_cap.current_seq_len(), 5);
+        assert_eq!(zero_cap.k()?.unwrap().dims(), &[1, 1, 5, 4]);
+
+        // Single-shot prefill growth yields same max_seq_len and contents as 1-token incremental appends.
+        let wide = Tensor::ones((1, 1, 300, 4), DType::F32, &device)?;
+        let mut single = KvCache::new(2, 128);
+        single.append(&wide, &wide)?;
+        let mut incr = KvCache::new(2, 128);
+        let one = Tensor::ones((1, 1, 1, 4), DType::F32, &device)?;
+        for _ in 0..300 {
+            incr.append(&one, &one)?;
+        }
+        assert_eq!(single.k_cache().max_seq_len(), incr.k_cache().max_seq_len());
+        assert_eq!(single.k()?.unwrap().dims(), incr.k()?.unwrap().dims());
         Ok(())
     }
 
